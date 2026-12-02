@@ -21,8 +21,13 @@ from typing import Optional
 BUFFER_LIMIT = 32 * 1024          # 正文缓存硬上限 32 KiB
 DEFAULT_MSS = 2048                # 每段最大字节（演练粒度）
 DEFAULT_WIN = 8 * 1024            # 每条子流初始发送窗口（4 段即占满）
+RECV_WIN = 8 * 1024               # 接收窗大小：右沿 = 下一待读 DSN + 8 KiB
 INITIAL_DSN = 4000                # 连接初始数据序号
 SUBFLOW_ISS = {"A": 1000, "B": 2000}  # 各子流各自的 TCP 初始序号
+
+MODE_LEGACY = "legacy"            # 原模式：DATA_ACK 手填，仅受各路 TCP 窗口约束
+MODE_RWND = "rwnd"                # 接收窗模式：共享 DSN 接收窗 + 点选到达 + 自动 DATA_ACK
+VALID_MODES = (MODE_LEGACY, MODE_RWND)
 
 
 def merge_intervals(intervals: list[list[int]]) -> list[list[int]]:
@@ -71,9 +76,11 @@ class Segment:
     incarnation: int          # 所属子流代次（重连后 +1）
     origin: Optional[str] = None  # 补发时记录原属子流
     acked: bool = False
+    seg_id: int = 0           # 全局段 ID，供页面点选模拟到达
 
     def to_dict(self) -> dict:
         return {
+            "id": self.seg_id,
             "kind": self.kind,
             "dsn_range": [self.dsn_start, self.dsn_end],
             "tcp_range": [self.tcp_seq, self.tcp_end],
@@ -130,17 +137,68 @@ class Subflow:
         }
 
 
+class ReceiverWindow:
+    """接收端共享接收窗（仅接收窗模式使用）。
+
+    右沿 ``rwnd_right = read_nxt + rwnd``，其中 ``read_nxt`` 是
+    “下一待读 DSN”。只有网管在页面填字节数试读、应用真正从该位置
+    取走连续已到数据后，``read_nxt`` 才推进、右沿才右移；点选段
+    到达只填充重组缓存并触发自动 DATA_ACK，TCP ACK 只释放子流
+    自己的发送窗口——两种确认都不移动右沿。
+
+    ``received`` 是接收端“曾经收到”的 DSN 并集（重复到达判定与
+    自动 DATA_ACK 连续前缀扫描用，试读不删除）；``arrived`` 是
+    当前重组缓存中“已到但尚未被试读取走”的区间，试读后从中扣除。
+    """
+
+    def __init__(self) -> None:
+        self.read_nxt = INITIAL_DSN
+        self.rwnd = RECV_WIN
+        self.received: list[list[int]] = []
+        self.arrived: list[list[int]] = []
+        self.arrival_count = 0
+        self.duplicate_count = 0
+        self.read_count = 0
+        self.bytes_read = 0
+        self.last_read: Optional[dict] = None
+
+    @property
+    def rwnd_right(self) -> int:
+        return self.read_nxt + self.rwnd
+
+    def snapshot(self) -> dict:
+        return {
+            "read_nxt": self.read_nxt,
+            "rwnd": self.rwnd,
+            "rwnd_right": self.rwnd_right,
+            "received_ranges": merge_intervals(
+                [list(x) for x in self.received]
+            ),
+            "arrived_ranges": merge_intervals(
+                [list(x) for x in self.arrived]
+            ),
+            "arrival_count": self.arrival_count,
+            "duplicate_count": self.duplicate_count,
+            "read_count": self.read_count,
+            "bytes_read": self.bytes_read,
+            "last_read": self.last_read,
+        }
+
+
 class MptcpEngine:
     def __init__(self) -> None:
         self.lock = Lock()
         self.reset_locked()
 
     # ------------------------------------------------------------------
-    def reset_locked(self) -> None:
+    def reset_locked(self, mode: str = MODE_LEGACY) -> None:
+        self.mode = mode
         self.mss = DEFAULT_MSS
         self.write_nxt = INITIAL_DSN     # 下一个待写入 DSN
         self.data_ack_point = INITIAL_DSN  # 连接级 DATA_ACK 累计点
         self.reclaim_base = INITIAL_DSN  # 已回收（可丢弃 payload）到哪
+        # 接收窗模式的接收端状态（legacy 下也构造，但不参与调度）
+        self.recv = ReceiverWindow()
         # payload 引用计数：ref_count[dsn] = 持有该字节的在线子流数
         # （尚未被任何在线子流发送的待发字节计数为 0）
         self.payload: dict[int, int] = {}
@@ -153,16 +211,23 @@ class MptcpEngine:
             "B": Subflow("B", SUBFLOW_ISS["B"], DEFAULT_WIN),
         }
         self.seg_counter = 0               # 全局段计数，决定轮转起点
+        self.seg_id_counter = 0             # 段 ID 计数（页面点选用）
         self.events: list[dict] = []
         self.bytes_written = 0
         self.bytes_data_acked = 0
         self.bytes_reclaimed = 0
         self.data_ack_events = 0
 
-    def reset(self) -> dict:
+    def reset(self, mode: str = MODE_LEGACY) -> dict:
+        if mode not in VALID_MODES:
+            raise ValueError(
+                f"未知演练模式：{mode}（仅支持 {VALID_MODES}）"
+            )
         with self.lock:
-            self.reset_locked()
-            self._log("reset", "演练状态已重置")
+            self.reset_locked(mode)
+            label = "接收窗模式（每轮空状态、两路在线）" if mode == MODE_RWND \
+                else "两级确认模式"
+            self._log("reset", f"演练状态已重置：{label}")
             return self.state_locked()
 
     # ------------------------------------------------------------------
@@ -235,11 +300,13 @@ class MptcpEngine:
         start, end = dsn_range
         length = end - start
         tcp_seq = flow.send_nxt
+        self.seg_id_counter += 1
         seg = Segment(
             kind=kind,
             dsn_start=start, dsn_end=end,
             tcp_seq=tcp_seq, tcp_end=tcp_seq + length,
             incarnation=flow.incarnation, origin=origin,
+            seg_id=self.seg_id_counter,
         )
         flow.segments.append(seg)
         flow.send_nxt += length
@@ -290,12 +357,17 @@ class MptcpEngine:
                     if not queue:
                         break
                     flow = flows[(start + i) % n]
+                    # 接收窗模式：本段 DSN 右端不得越过“共享”接收窗右沿
+                    # （右沿 = 下一待读 DSN + 8 KiB，两路同一把尺子）；
+                    # legacy 模式不设此约束。各路另外仍受自己 TCP 窗口限制。
+                    front_start = queue[0][0]
+                    rwnd_room = (self.recv.rwnd_right - front_start
+                                 if self.mode == MODE_RWND else self.mss)
+                    budget = min(flow.window_available, self.mss, rwnd_room)
                     if queue_take == "retrans":
-                        seg = self._take_retrans(
-                            min(flow.window_available, self.mss))
+                        seg = self._take_retrans(budget)
                     else:
-                        seg = self._take_pending(
-                            min(flow.window_available, self.mss))
+                        seg = self._take_pending(budget)
                     if seg is None:
                         continue
                     origin = (self.retrans_origin.get(seg[0], "?")
@@ -419,8 +491,17 @@ class MptcpEngine:
             return self.state_locked()
 
     def data_ack(self, ack_dsn: int) -> dict:
-        """连接级 DATA_ACK：累积确认 DSN，配合各路 TCP 确认后回收缓存。"""
+        """连接级 DATA_ACK：累积确认 DSN，配合各路 TCP 确认后回收缓存。
+
+        接收窗模式下 DATA_ACK 由接收端按连续到达前缀自动回报，
+        手填入口被拒绝（页面也不展示手填行）。
+        """
         with self.lock:
+            if self.mode == MODE_RWND:
+                raise RuntimeError(
+                    "接收窗模式下 DATA_ACK 由接收端按收齐的连续前缀自动"
+                    "回报，请在页面点选已发段模拟到达；不再接受手填"
+                )
             if not (self.data_ack_point <= ack_dsn <= self.write_nxt):
                 raise ValueError(
                     f"DATA_ACK {ack_dsn} 越界：应在 "
@@ -441,6 +522,160 @@ class MptcpEngine:
                 self.retrans_queue = subtract_intervals(
                     self.retrans_queue, [[INITIAL_DSN, ack_dsn]]
                 )
+            self._pump_locked()
+            self._reclaim_locked()
+            return self.state_locked()
+
+    # ------------------------------------------------------------------
+    # 接收窗模式：点选到达 / 自动 DATA_ACK / 试读
+    # ------------------------------------------------------------------
+    def _find_segment(self, seg_id: int) -> tuple[Subflow, Segment]:
+        for flow in self.subflows.values():
+            for seg in flow.segments:
+                if seg.seg_id == seg_id:
+                    return flow, seg
+        raise KeyError(f"未找到已发段 #{seg_id}（可能已随重置清空）")
+
+    def _advance_auto_data_ack_locked(self) -> None:
+        """接收端按“已收齐的连续前缀”自动推进 DATA_ACK（代替手填）。
+
+        从当前累计点沿 ``received`` 并集向后扫描覆盖它的区间；
+        遇到第一个缺口即停。DATA_ACK 只表示 MPTCP 层收齐，
+        不触碰 read_nxt / 接收窗右沿。
+        """
+        point = self.data_ack_point
+        received = merge_intervals([list(x) for x in self.recv.received])
+        while True:
+            nxt = point
+            for s, e in received:
+                if s <= point < e:
+                    nxt = e
+                    break
+            if nxt == point:
+                break  # point 处是缺口（或尚未到达）
+            point = nxt
+        if point > self.data_ack_point:
+            delta = point - self.data_ack_point
+            self.data_ack_point = point
+            self.data_ack_events += 1
+            self.bytes_data_acked += delta
+            self._log(
+                "data_ack",
+                f"接收端收齐连续前缀，自动回报 DATA_ACK -> {point}"
+                f"（本次 {delta} B）；注意接收窗右沿仍为 "
+                f"{self.recv.rwnd_right}，只有试读才推进右沿",
+            )
+
+    def arrive_segment(self, seg_id: int) -> dict:
+        """网页点选已发段：模拟该段到达接收端。
+
+        按 DSN 共享接收端：任意一路的段到达都计入同一重组缓存；
+        按任意顺序点选即可制造乱序；对“曾经收到过”的段再次点选
+        记为重复到达（DSN 去重，不改变任何窗口/确认点）。
+        """
+        with self.lock:
+            if self.mode != MODE_RWND:
+                raise RuntimeError("当前不是接收窗模式，请先切换到接收窗模式")
+            flow, seg = self._find_segment(seg_id)
+            r = self.recv
+            s, e = seg.dsn_start, seg.dsn_end
+            r.arrival_count += 1
+            received = merge_intervals([list(x) for x in r.received])
+            is_duplicate = not subtract_intervals([[s, e]], received)
+            if is_duplicate:
+                r.duplicate_count += 1
+                self._log(
+                    "arrive_dup",
+                    f"子流 {flow.name} 段 #{seg_id} DSN [{s},{e}) "
+                    f"重复到达：接收端已收过该 DSN 区间，按 DSN 去重；"
+                    f"自动 DATA_ACK={self.data_ack_point}、接收窗右沿="
+                    f"{r.rwnd_right} 均不变",
+                )
+            else:
+                r.received = merge_intervals(r.received + [[s, e]])
+                r.arrived = merge_intervals(r.arrived + [[s, e]])
+                view = merge_intervals([list(x) for x in r.arrived])
+                self._log(
+                    "arrive",
+                    f"子流 {flow.name} 段 #{seg_id} DSN [{s},{e})"
+                    f"（{e - s} B）到达接收端（可乱序点选）；"
+                    f"重组缓存已到未读区间 {view}",
+                )
+                self._advance_auto_data_ack_locked()
+            # 到达本身不放开接收窗额度（额度只随试读释放）；
+            # 自动 DATA_ACK 后可能满足两级回收，pump 幂等兜底。
+            self._pump_locked()
+            self._reclaim_locked()
+            return self.state_locked()
+
+    def recv_read(self, size: int) -> dict:
+        """填字节数试读：从下一待读 DSN（read_nxt）取连续已到数据。
+
+        最多取 ``size`` 字节；read_nxt 处若为缺口则立即停止，
+        实际读出的是 ``[read_nxt, read_nxt+k)`` 这一段连续区间。
+        读出多少就把 read_nxt/接收窗右沿推进多少，并立即 pump
+        续发（有待发数据且任一路 TCP 窗口可用时）。
+        """
+        if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+            raise ValueError("试读字节数必须为正整数")
+        with self.lock:
+            if self.mode != MODE_RWND:
+                raise RuntimeError("当前不是接收窗模式，请先切换到接收窗模式")
+            r = self.recv
+            start = r.read_nxt
+            requested = size
+            k = 0
+            cur = start
+            remaining = size
+            stop_reason = "size"
+            for s, e in merge_intervals([list(x) for x in r.arrived]):
+                if e <= cur:
+                    continue
+                if s > cur:
+                    stop_reason = "gap"   # 下一待读位置就是缺口
+                    break
+                take = min(e - cur, remaining)
+                k += take
+                cur += take
+                remaining -= take
+                if remaining == 0:
+                    stop_reason = "size"  # 读够请求量
+                    break
+            else:
+                stop_reason = "gap"       # 已到区间耗尽，后面即缺口
+            actual = [[start, start + k]] if k > 0 else []
+            if k > 0:
+                # 从重组缓存中扣除已被应用取走的字节，推进待读点
+                r.arrived = subtract_intervals(r.arrived, [[start, start + k]])
+                r.read_nxt = start + k
+                r.bytes_read += k
+            r.read_count += 1
+            r.last_read = {
+                "requested": requested,
+                "bytes": k,
+                "ranges": actual,
+                "reason": stop_reason,
+                "read_nxt": r.read_nxt,
+                "rwnd_right": r.rwnd_right,
+            }
+            if k > 0:
+                why = ("读够请求量" if stop_reason == "size"
+                       else "遇到缺口/已到末端即停")
+                self._log(
+                    "read",
+                    f"试读请求 {requested} B：从下一待读 DSN {start} "
+                    f"实际读出 [{start},{start + k})（{k} B，{why}），"
+                    f"页面显示实际区间；read_nxt -> {r.read_nxt}，"
+                    f"接收窗右沿 -> {r.rwnd_right}，放开 {k} B 新发额度"
+                )
+            else:
+                self._log(
+                    "read",
+                    f"试读请求 {requested} B：下一待读 DSN {start} 处"
+                    f"尚无连续到达数据（缺口），实际读出 0 B；"
+                    f"read_nxt={r.read_nxt}、接收窗右沿={r.rwnd_right} 不变"
+                )
+            # 读出多少放开多少：立即调度续发
             self._pump_locked()
             self._reclaim_locked()
             return self.state_locked()
@@ -498,11 +733,14 @@ class MptcpEngine:
 
     def state_locked(self) -> dict:
         return {
+            "mode": self.mode,
             "config": {
                 "buffer_limit": BUFFER_LIMIT,
                 "mss": self.mss,
                 "initial_dsn": INITIAL_DSN,
+                "recv_win": RECV_WIN,
             },
+            "receiver": self.recv.snapshot(),
             "connection": {
                 "write_nxt": self.write_nxt,
                 "data_ack": self.data_ack_point,

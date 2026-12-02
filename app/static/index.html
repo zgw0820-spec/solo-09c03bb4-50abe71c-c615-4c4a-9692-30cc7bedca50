@@ -89,12 +89,72 @@
   .subhead { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
   .subhead h3 { margin: 0; font-size: 15px; }
   .small { font-size: 12px; color: var(--muted); }
+  /* 模式切换 */
+  .modeswitch { display: flex; gap: 4px; background: var(--bg);
+    border: 1px solid var(--line); border-radius: 9px; padding: 3px; }
+  .modeswitch button { border: 1px solid transparent; background: transparent;
+    color: var(--muted); padding: 6px 12px; }
+  .modeswitch button.active { background: var(--panel2); color: var(--text);
+    border-color: var(--a); box-shadow: 0 0 0 1px rgba(56,189,248,.25); }
+  /* 接收窗 */
+  .edge-val { color: var(--warn) !important; font-size: 18px !important; }
+  .lastread { margin-top: 10px; padding: 9px 12px; border-radius: 8px;
+    background: var(--bg); border: 1px dashed var(--line); font-size: 13px; }
+  .lastread.ok { border-color: var(--ok); }
+  .lastread.gap { border-color: var(--warn); }
+  button.mini { padding: 2px 9px; font-size: 11.5px; border-radius: 6px; }
+  .strip { margin: 26px 0 8px; }
+  .strip-head { position: relative; height: 20px; }
+  .strip-head .mlabel { position: absolute; top: 0; transform: translateX(-50%);
+    font-size: 11px; white-space: nowrap; color: var(--muted); }
+  .strip-head .mlabel.read { color: var(--a); }
+  .strip-head .mlabel.edge { color: var(--warn); font-weight: 600; }
+  .strip-grid { display: grid; gap: 6px; }
+  .lane { position: relative; height: 28px; background: var(--bg);
+    border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .lane .ll { position: absolute; left: 6px; top: 50%; transform: translateY(-50%);
+    font-size: 11px; color: var(--muted); z-index: 4; background: var(--bg);
+    padding: 1px 6px 1px 2px; border-radius: 4px; pointer-events: none; }
+  .winzone { position: absolute; top: 0; bottom: 0; z-index: 1; pointer-events: none;
+    background: rgba(251,191,36,.10); border-left: 2px dashed rgba(251,191,36,.7);
+    border-right: 2px dashed rgba(251,191,36,.7); }
+  .markerline { position: absolute; top: 0; bottom: 0; width: 0; z-index: 2;
+    pointer-events: none; }
+  .markerline.read { border-left: 2px solid var(--a); opacity: .8; }
+  .markerline.edge { border-left: 2px solid var(--warn); opacity: .9; }
+  .blk { position: absolute; top: 4px; bottom: 4px; z-index: 3;
+    border-radius: 4px; cursor: pointer; min-width: 5px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 10px; font-weight: 700; overflow: hidden; white-space: nowrap;
+    transition: transform .08s ease, box-shadow .08s ease; }
+  .blk:hover { transform: scaleY(1.12); z-index: 5; box-shadow: 0 0 0 2px rgba(255,255,255,.35); }
+  .blk.a { background: rgba(56,189,248,.28); border: 1px solid var(--a); color: #e0f2fe; }
+  .blk.b { background: rgba(52,211,153,.26); border: 1px solid var(--b); color: #d1fae5; }
+  .blk.got { background: rgba(74,222,128,.55); border-color: var(--ok); color: #052e16; }
+  .blk.wait { background: repeating-linear-gradient(45deg, rgba(148,163,184,.16) 0 4px,
+      rgba(148,163,184,.05) 4px 8px); border-style: dashed; }
+  .blk.rcv { background: rgba(74,222,128,.35); border: 1px solid var(--ok);
+    cursor: default; color: #bbf7d0; }
+  .axis { position: relative; height: 18px; margin-top: 4px; font-size: 11px;
+    color: var(--muted); font-variant-numeric: tabular-nums; }
+  .axis span { position: absolute; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 8px;
+    font-size: 12px; color: var(--muted); }
+  .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px;
+    margin-right: 5px; vertical-align: -1px; }
+  .kind-arrive { color: var(--a); }
+  .kind-arrive_dup { color: var(--warn); }
+  .kind-read { color: var(--ok); }
 </style>
 </head>
 <body>
 <header>
   <h1>MPTCP 双专线发送端演练</h1>
   <span class="hint">两级确认：子流 TCP ACK 释放本路窗口 · 连接 DATA_ACK + 各在线路 TCP 确认齐备才回收正文缓存（32 KiB）</span>
+  <nav class="modeswitch" id="modeSwitch">
+    <button id="modeLegacyBtn" type="button" onclick="switchMode('legacy')">两级确认模式</button>
+    <button id="modeRwndBtn" type="button" onclick="switchMode('rwnd')">接收窗模式（8 KiB 共享窗）</button>
+  </nav>
   <span style="flex:1"></span>
   <button class="warn" onclick="resetAll()">重置演练</button>
 </header>
@@ -127,12 +187,54 @@
       <button onclick="tcpAck('B')">提交 B 的 TCP ACK</button>
       <button onclick="ackAll('B')">ACK 到 send_nxt</button>
     </div>
-    <div class="row" style="margin-top:10px">
+    <div class="row" style="margin-top:10px" id="dataAckRow">
       <strong>连接 DATA_ACK：</strong>
       <input id="dataAck" type="number" placeholder="ack_dsn">
       <button class="warn" onclick="dataAck()">提交 DATA_ACK</button>
       <button onclick="dataAckTo(4000)">到 4000</button>
       <button onclick="dataAckAll()">ACK 到 write_nxt</button>
+    </div>
+    <div class="row" style="margin-top:10px; display:none" id="dataAckAutoNote">
+      <span class="tag data">自动</span>
+      <span class="small">接收窗模式：DATA_ACK 由接收端按“已收齐的连续 DSN 前缀”自动回报，无需手填；TCP ACK 仍由网管在上方提交。两种确认都不移动接收窗右沿。</span>
+    </div>
+  </section>
+
+  <section class="panel" id="recvPanel" style="display:none">
+    <h2>接收窗模式 · 接收端（两路共用同一个 8 KiB 接收窗，每轮空状态、两路在线）</h2>
+    <div class="row" style="margin-bottom:6px">
+      <strong>填字节数试读：</strong>
+      <input id="readSize" type="number" value="4096" min="1" max="32768">
+      <button class="primary" onclick="doRecvRead()">试读（从下一待读 DSN 取数，遇缺口即停）</button>
+      <button class="mini" onclick="recvReadN(2048)">试读 2 KiB</button>
+      <button class="mini" onclick="recvReadN(4096)">试读 4 KiB</button>
+      <button class="mini" onclick="recvReadN(8192)">试读 8 KiB</button>
+      <button class="mini" onclick="arriveAll()">全部已发段依次到达</button>
+    </div>
+    <div id="lastRead" class="lastread">尚未试读。</div>
+    <div class="kv" style="margin-top:12px">
+      <div class="cell"><div class="k">下一待读 DSN（read_nxt）</div><div class="v mono" id="rvReadNxt">-</div></div>
+      <div class="cell"><div class="k">接收窗大小</div><div class="v mono" id="rvRwnd">-</div></div>
+      <div class="cell"><div class="k">接收窗右沿 = read_nxt + 8 KiB</div><div class="v mono edge-val" id="rvRight">-</div></div>
+      <div class="cell"><div class="k">自动 DATA_ACK（连续前缀）</div><div class="v mono" id="rvDataAck">-</div></div>
+      <div class="cell"><div class="k">点选到达 / 其中重复</div><div class="v mono"><span id="rvArrivals">0</span> / <span id="rvDup">0</span></div></div>
+      <div class="cell"><div class="k">试读次数 / 累计读出 B</div><div class="v mono"><span id="rvReads">0</span> / <span id="rvBytesRead">0</span></div></div>
+    </div>
+    <div style="margin-top:10px" class="small">
+      接收端重组缓存（已到未读区间，试读后扣除）：<span class="ranges" id="rvArrivedRanges">[]</span>
+    </div>
+    <div class="strip" id="rwndStrip"></div>
+    <div class="legend">
+      <span><i style="background:rgba(251,191,36,.25);border:1px dashed var(--warn)"></i>共享接收窗 [read_nxt, 右沿)</span>
+      <span><i style="background:rgba(56,189,248,.28);border:1px solid var(--a)"></i>A 路已发段</span>
+      <span><i style="background:rgba(52,211,153,.26);border:1px solid var(--b)"></i>B 路已发段</span>
+      <span><i style="background:rgba(74,222,128,.55);border:1px solid var(--ok)"></i>已到达接收端</span>
+      <span><i style="background:repeating-linear-gradient(45deg,rgba(148,163,184,.3) 0 4px,rgba(148,163,184,.08) 4px 8px);border:1px dashed var(--muted)"></i>已发未达（点按模拟到达）</span>
+      <span><i style="background:rgba(74,222,128,.35);border:1px solid var(--ok)"></i>重组缓存</span>
+    </div>
+    <div class="small" style="margin-top:8px">
+      操作建议：先“连写 8 段 × MSS”观察两路 TCP 窗口都有余量却停发；在下方轨道按乱序点选 4 个已发段（可对同一段再点一次模拟重复）；
+      然后试读 4 KiB 看实际读出区间与读后续发；再试读 8 KiB 观察“遇缺口即停”。轨道上的 A/B 段块与各路段表中的按钮都可点选。
     </div>
   </section>
 
@@ -141,7 +243,7 @@
       <h2>连接与正文缓存</h2>
       <div class="kv">
         <div class="cell"><div class="k">write_nxt（写入点）</div><div class="v mono" id="writeNxt">-</div></div>
-        <div class="cell"><div class="k">DATA_ACK</div><div class="v mono" id="dataAckVal">-</div></div>
+        <div class="cell"><div class="k" id="dataAckLabel">DATA_ACK</div><div class="v mono" id="dataAckVal">-</div></div>
         <div class="cell"><div class="k">reclaim_base（回收点）</div><div class="v mono" id="reclaimBase">-</div></div>
         <div class="cell"><div class="k">累计写入</div><div class="v mono" id="bytesWritten">-</div></div>
         <div class="cell"><div class="k">累计 DATA_ACK 字节</div><div class="v mono" id="bytesDataAcked">-</div></div>
@@ -229,19 +331,64 @@ async function dataAck() {
 }
 const dataAckTo = (v) => post('/api/data-ack', {ack_dsn: v});
 const dataAckAll = () => post('/api/data-ack', {ack_dsn: state.connection.write_nxt});
-const resetAll = () => post('/api/reset');
+const resetAll = () => post('/api/reset', {mode: state ? state.mode : 'legacy'});
+
+// ---- 接收窗模式 ----
+async function switchMode(mode) {
+  // 切换模式即开新一轮：引擎重置为空状态；rwnd 下两路初始在线
+  try { await post('/api/reset', {mode}); } catch (e) { /* toast 已提示 */ }
+}
+async function doRecvRead() {
+  const size = parseInt(document.getElementById('readSize').value, 10);
+  if (!Number.isFinite(size) || size <= 0) return showToast('请输入正整数试读字节数');
+  try { await post('/api/recv/read', {size}); } catch (e) {}
+}
+async function recvReadN(n) {
+  document.getElementById('readSize').value = n;
+  try { await post('/api/recv/read', {size: n}); } catch (e) {}
+}
+async function arriveSeg(id) {
+  try { await post('/api/recv/arrive', {segment_id: id}); } catch (e) {}
+}
+async function arriveAll() {
+  if (!state) return;
+  const ids = [];
+  for (const f of ['A', 'B']) {
+    for (const s of state.subflows[f].segments) {
+      if (!ids.includes(s.id)) ids.push(s.id);
+    }
+  }
+  for (const id of ids) {
+    try { await post('/api/recv/arrive', {segment_id: id}); } catch (e) { break; }
+  }
+}
+function rangeCovered(ranges, s, e) {
+  return (ranges || []).some(([cs, ce]) => cs <= s && e <= ce);
+}
 
 function flowPanel(name, f) {
   const color = name === 'A' ? 'var(--a)' : 'var(--b)';
   const winPct = Math.round(100 * f.window_in_use / f.window_limit);
-  const segs = f.segments.slice().reverse().map(s => `
+  const rwnd = state && state.mode === 'rwnd';
+  const recvRanges = rwnd ? state.receiver.received_ranges : [];
+  const segs = f.segments.slice().reverse().map(s => {
+    const got = rwnd && rangeCovered(recvRanges, s.dsn_range[0], s.dsn_range[1]);
+    const arriveCell = rwnd ? `
+      <td><button class="mini ${got ? '' : 'primary'}" type="button"
+        title="模拟该段到达接收端；对已到达段再点一次即模拟重复到达"
+        onclick="arriveSeg(${s.id})">${got ? '↻ 再次到达（重复）' : '模拟到达'}</button></td>` : '';
+    return `
     <tr>
       <td><span class="tag ${s.kind}">${s.kind === 'retrans' ? '补发' + (s.origin ? '（原'+s.origin+'路）' : '') : '原始'}</span></td>
       <td class="mono">[${s.dsn_range[0]}, ${s.dsn_range[1]})</td>
       <td class="mono">[${s.tcp_range[0]}, ${s.tcp_range[1]})</td>
       <td>${s.incarnation}</td>
       <td><span class="tag ${s.acked ? 'acked' : 'unacked'}">${s.acked ? 'TCP 已确认' : '在途'}</span></td>
-    </tr>`).join('');
+      ${arriveCell}
+    </tr>`;
+  }).join('');
+  const arriveHead = rwnd ? '<th>接收到达（点选模拟）</th>' : '';
+  const emptySpan = rwnd ? 6 : 5;
   return `
   <div class="panel flow${name}">
     <div class="subhead">
@@ -258,24 +405,124 @@ function flowPanel(name, f) {
       <div class="cell"><div class="k">TCP ACK 次数</div><div class="v mono">${f.ack_events}</div></div>
     </div>
     <div style="margin-top:10px">
-      <div class="small">发送窗口：${fmt(f.window_in_use)} / ${fmt(f.window_limit)} B（余量 ${fmt(f.window_available)} B）</div>
+      <div class="small">发送窗口（本路 TCP）：${fmt(f.window_in_use)} / ${fmt(f.window_limit)} B（余量 ${fmt(f.window_available)} B）</div>
       <div class="bar"><i style="width:${winPct}%;background:${color}"></i></div>
     </div>
     <div class="small" style="margin-top:8px">
       本路在途（未 TCP 确认）DSN 区间：<span class="ranges">${ranges(f.unacked_dsn_ranges)}</span>
     </div>
     <table style="margin-top:8px">
-      <thead><tr><th>类型</th><th>DSN 区间（数据序号）</th><th>TCP 序号区间</th><th>代次</th><th>状态</th></tr></thead>
-      <tbody>${segs || '<tr><td colspan="5" class="small">暂无发送记录</td></tr>'}</tbody>
+      <thead><tr><th>类型</th><th>DSN 区间（数据序号）</th><th>TCP 序号区间</th><th>代次</th><th>状态</th>${arriveHead}</tr></thead>
+      <tbody>${segs || `<tr><td colspan="${emptySpan}" class="small">暂无发送记录</td></tr>`}</tbody>
     </table>
   </div>`;
+}
+
+function renderRecv() {
+  const r = state.receiver, c = state.connection, cfg = state.config;
+  document.getElementById('rvReadNxt').textContent = r.read_nxt;
+  document.getElementById('rvRwnd').textContent = fmt(r.rwnd) + ' B';
+  document.getElementById('rvRight').textContent = r.rwnd_right;
+  document.getElementById('rvDataAck').textContent = c.data_ack + '（自动）';
+  document.getElementById('rvArrivals').textContent = r.arrival_count;
+  document.getElementById('rvDup').textContent = r.duplicate_count;
+  document.getElementById('rvReads').textContent = r.read_count;
+  document.getElementById('rvBytesRead').textContent = fmt(r.bytes_read);
+  document.getElementById('rvArrivedRanges').textContent = ranges(r.arrived_ranges);
+
+  const lr = r.last_read;
+  const box = document.getElementById('lastRead');
+  if (!lr) {
+    box.className = 'lastread';
+    box.textContent = '尚未试读。';
+  } else if (lr.bytes === 0) {
+    box.className = 'lastread gap';
+    box.innerHTML = `最近试读请求 <b>${fmt(lr.requested)} B</b>：下一待读 DSN ` +
+      `<span class="mono">${lr.read_nxt}</span> 处是缺口，<b>实际读出 0 B</b>，` +
+      `read_nxt 与右沿 <span class="mono">${lr.rwnd_right}</span> 不变。`;
+  } else {
+    const rs = lr.ranges.map(([s, e]) =>
+      `<span class="mono tag data">[${s}, ${e})</span> 共 <b>${fmt(e - s)} B</b>`).join(' ');
+    const stopped = lr.reason === 'size'
+      ? '已读够请求量'
+      : '遇到缺口即停（后续 DSN 尚未到达）';
+    box.className = 'lastread ' + (lr.reason === 'size' ? 'ok' : 'gap');
+    box.innerHTML = `最近试读请求 <b>${fmt(lr.requested)} B</b>：实际读出区间 ${rs}；` +
+      `${stopped}。read_nxt 推进到 <span class="mono">${lr.read_nxt}</span>，` +
+      `接收窗右沿放开到 <span class="mono" style="color:var(--warn)">${lr.rwnd_right}</span>，` +
+      `已立即续发。`;
+  }
+
+  // ---- DSN 轨道：统一坐标域，窗口区/两条子流段/重组缓存同尺 ----
+  const lo = cfg.initial_dsn;
+  let hi = Math.max(c.write_nxt, r.rwnd_right);
+  for (const f of ['A', 'B']) {
+    for (const s of state.subflows[f].segments) {
+      hi = Math.max(hi, s.dsn_range[1]);
+    }
+  }
+  if (hi <= lo) hi = lo + r.rwnd;
+  const X = (d) => ((d - lo) / (hi - lo)) * 100;
+  const pct = (s, e) => ({left: X(s), width: Math.max(0.35, X(e) - X(s))});
+  const winL = X(r.read_nxt), winW = Math.max(0, X(r.rwnd_right) - winL);
+
+  const segBlocks = (name) => state.subflows[name].segments.map(s => {
+    const [s0, s1] = s.dsn_range;
+    const got = rangeCovered(r.received_ranges, s0, s1);
+    const p = pct(s0, s1);
+    const cls = `blk ${name.toLowerCase()} ${got ? 'got' : 'wait'}`;
+    const tip = `${name} 路段 #${s.id} DSN [${s0},${s1}) TCP [${s.tcp_range[0]},${s.tcp_range[1]})` +
+      (got ? '：已到达，再点一次模拟重复到达' : '：已发未达，点按模拟到达（可乱序）');
+    return `<div class="${cls}" style="left:${p.left}%;width:${p.width}%" ` +
+      `title="${tip}" onclick="arriveSeg(${s.id})">${got ? '✓' : '·'}</div>`;
+  }).join('');
+
+  const rcvBlocks = r.arrived_ranges.map(([s0, s1]) => {
+    const p = pct(s0, s1);
+    return `<div class="blk rcv" style="left:${p.left}%;width:${p.width}%" ` +
+      `title="重组缓存已到未读 [${s0},${s1})">${s1 - s0 >= 1024 ? '缓存' : ''}</div>`;
+  }).join('');
+
+  document.getElementById('rwndStrip').innerHTML = `
+    <div class="strip-head">
+      <span class="mlabel read" style="left:${winL}%;${winL < 12 ? 'transform:none;margin-left:4px' : ''}">read_nxt=${r.read_nxt}</span>
+      <span class="mlabel edge" style="left:${X(r.rwnd_right)}%;${X(r.rwnd_right) > 88 ? 'transform:translateX(-100%);margin-right:4px' : ''}">右沿=${r.rwnd_right}</span>
+    </div>
+    <div class="strip-grid">
+      <div class="lane">
+        <div class="winzone" style="left:${winL}%;width:${winW}%"></div>
+        <div class="markerline read" style="left:${winL}%"></div>
+        <div class="markerline edge" style="left:${X(r.rwnd_right)}%"></div>
+        <span class="ll">接收重组</span>${rcvBlocks}
+      </div>
+      <div class="lane">
+        <div class="winzone" style="left:${winL}%;width:${winW}%"></div>
+        <div class="markerline read" style="left:${winL}%"></div>
+        <div class="markerline edge" style="left:${X(r.rwnd_right)}%"></div>
+        <span class="ll" style="color:var(--a)">A 路</span>${segBlocks('A')}
+      </div>
+      <div class="lane">
+        <div class="winzone" style="left:${winL}%;width:${winW}%"></div>
+        <div class="markerline read" style="left:${winL}%"></div>
+        <div class="markerline edge" style="left:${X(r.rwnd_right)}%"></div>
+        <span class="ll" style="color:var(--b)">B 路</span>${segBlocks('B')}
+      </div>
+    </div>
+    <div class="axis">
+      <span style="left:0">DSN ${lo}</span>
+      <span style="left:50%;transform:translateX(-50%)">${Math.round((lo + hi) / 2)}</span>
+      <span style="right:0">${hi}</span>
+    </div>`;
 }
 
 function render() {
   if (!state) return;
   const c = state.connection, b = state.buffer;
+  const rwnd = state.mode === 'rwnd';
   document.getElementById('writeNxt').textContent = c.write_nxt;
   document.getElementById('dataAckVal').textContent = c.data_ack;
+  document.getElementById('dataAckLabel').textContent =
+    rwnd ? 'DATA_ACK（接收端自动）' : 'DATA_ACK';
   document.getElementById('reclaimBase').textContent = c.reclaim_base;
   document.getElementById('bytesWritten').textContent = fmt(c.bytes_written);
   document.getElementById('bytesDataAcked').textContent = fmt(c.bytes_data_acked);
@@ -291,9 +538,21 @@ function render() {
     `<div class="ev"><span class="t mono">#${ev.id}</span>` +
     `<span class="kind-${ev.kind}">[${ev.kind}]</span> ${ev.message}</div>`
   ).join('');
+  // 模式相关界面
+  document.getElementById('recvPanel').style.display = rwnd ? '' : 'none';
+  document.getElementById('dataAckRow').style.display = rwnd ? 'none' : '';
+  document.getElementById('dataAckAutoNote').style.display = rwnd ? '' : 'none';
+  document.getElementById('modeRwndBtn').classList.toggle('active', rwnd);
+  document.getElementById('modeLegacyBtn').classList.toggle('active', !rwnd);
+  if (rwnd) renderRecv();
 }
 
-api('/api/state');
+api('/api/state').then(() => {
+  // 深链 ?mode=rwnd 直接开一轮接收窗演练（空状态、两路在线）
+  if (new URLSearchParams(location.search).get('mode') === 'rwnd') {
+    switchMode('rwnd');
+  }
+});
 </script>
 </body>
 </html>
